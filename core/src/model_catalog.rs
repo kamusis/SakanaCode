@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Once, RwLock};
+use std::sync::{LazyLock, Mutex, Once, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,10 @@ static MODELS: LazyLock<RwLock<BTreeMap<String, Vec<ModelMetadata>>>> = LazyLock
     }
     RwLock::new(map)
 });
+
+/// Serializes `models.json` read-modify-write cycles without blocking in-memory
+/// `MODELS` readers during disk I/O.
+static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
 /// One model from `/models`, including local overrides, stored in `models.json`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -102,8 +106,19 @@ pub async fn refresh(api_key: &str) -> Result<Vec<String>, LlmError> {
 /// Returns canonical `provider/model` ids in provider listing order.
 pub async fn refresh_all() -> Vec<String> {
     let results = fetch_providers(providers::all(), Provider::resolve_api_key).await;
-    let mut models = MODELS.write().unwrap();
-    apply_refresh_results(&mut models, results, cache_path().as_deref())
+    let (canonical, updates) = {
+        let mut models = MODELS.write().unwrap();
+        apply_refresh_results(&mut models, results)
+    };
+    if !updates.is_empty() {
+        if let Some(path) = cache_path() {
+            let _guard = CACHE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            save_many(&path, &updates);
+        }
+    }
+    canonical
 }
 
 async fn fetch_providers(
@@ -123,21 +138,19 @@ async fn fetch_providers(
     futures::future::join_all(tasks).await
 }
 
-fn apply_refresh_results(
+fn apply_refresh_results<'a>(
     store: &mut BTreeMap<String, Vec<ModelMetadata>>,
-    results: Vec<(&str, Result<Vec<ModelMetadata>, LlmError>)>,
-    cache: Option<&Path>,
-) -> Vec<String> {
+    results: Vec<(&'a str, Result<Vec<ModelMetadata>, LlmError>)>,
+) -> (Vec<String>, Vec<(&'a str, Vec<ModelMetadata>)>) {
     let mut canonical = Vec::new();
+    let mut updates = Vec::new();
     for (provider_id, result) in results {
         match result {
             Ok(fetched) => {
-                if let Some(path) = cache {
-                    save(path, provider_id, &fetched);
-                }
                 for m in &fetched {
                     canonical.push(providers::canonical_model_id(provider_id, &m.id));
                 }
+                updates.push((provider_id, fetched.clone()));
                 store.insert(provider_id.to_owned(), fetched);
             }
             Err(err) => {
@@ -150,22 +163,23 @@ fn apply_refresh_results(
             }
         }
     }
-    canonical
+    (canonical, updates)
 }
 
-/// Replace the active provider's models with a fetched list. The write lock
-/// spans the cache update, so two refreshes can't interleave it.
+/// Replace the active provider's models with a fetched list.
 pub(crate) fn update(fetched: Vec<ModelMetadata>) {
-    update_provider(&providers::active().id, fetched);
-}
-
-/// Replace `provider_id`'s models with a fetched list.
-pub(crate) fn update_provider(provider_id: &str, fetched: Vec<ModelMetadata>) {
-    let mut models = MODELS.write().unwrap();
-    if let Some(path) = cache_path() {
-        save(&path, provider_id, &fetched);
+    let provider_id = providers::active().id.as_str();
+    let to_save = fetched.clone();
+    {
+        let mut models = MODELS.write().unwrap();
+        models.insert(provider_id.to_owned(), fetched);
     }
-    models.insert(provider_id.to_owned(), fetched);
+    if let Some(path) = cache_path() {
+        let _guard = CACHE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        save(&path, provider_id, &to_save);
+    }
 }
 
 /// The active provider's model ids, cached or fetched, in listing order.
@@ -197,10 +211,27 @@ pub fn canonical_model_ids() -> Vec<String> {
 
 /// The efforts `model_id` accepts, from `providers.json`.
 ///
-/// Accepts either bare `model` (routed to the default provider) or canonical
-/// `provider/model`.
+/// Accepts either bare `model` (including wire ids containing `/` when listed
+/// on the default provider) or canonical `provider/model`.
 pub fn reasoning_efforts(model_id: &str) -> Vec<String> {
-    providers::resolve_model(model_id)
+    let models = MODELS.read().unwrap();
+    reasoning_efforts_in(providers::all(), &models, model_id)
+}
+
+fn reasoning_efforts_in(
+    all_providers: &[Provider],
+    store: &BTreeMap<String, Vec<ModelMetadata>>,
+    model_id: &str,
+) -> Vec<String> {
+    if let Some(default) = all_providers.first() {
+        if store
+            .get(&default.id)
+            .is_some_and(|list| list.iter().any(|m| m.id == model_id))
+        {
+            return default.efforts_for(model_id).into_owned();
+        }
+    }
+    providers::resolve_provider_and_model(all_providers, model_id)
         .map_or_default(|(provider, wire_id)| provider.efforts_for(wire_id).into_owned())
 }
 
@@ -241,9 +272,16 @@ fn lookup_in<'a>(
     default_provider: &str,
     model_id: &str,
 ) -> Option<&'a ModelMetadata> {
-    let (provider_id, wire_id) = match providers::split_model_spec(model_id) {
-        (Some(pid), mid) => (pid, mid),
-        (None, mid) => (default_provider, mid),
+    // Exact match on the default provider first so bare wire ids that contain
+    // `/` (e.g. `Qwen/Qwen3-Coder`) stay backward-compatible.
+    if let Some(found) = store
+        .get(default_provider)
+        .and_then(|list| list.iter().find(|m| m.id == model_id))
+    {
+        return Some(found);
+    }
+    let (Some(provider_id), wire_id) = providers::split_model_spec(model_id) else {
+        return None;
     };
     store.get(provider_id)?.iter().find(|m| m.id == wire_id)
 }
@@ -292,12 +330,19 @@ fn cache_path() -> Option<PathBuf> {
 /// Store `fetched` as `provider`'s list in the cache at `path`, keeping the
 /// other providers' lists.
 fn save(path: &Path, provider: &str, fetched: &[ModelMetadata]) {
+    save_many(path, &[(provider, fetched.to_vec())]);
+}
+
+/// Atomically replace multiple providers' cached lists in a single read-modify-write.
+fn save_many(path: &Path, updates: &[(&str, Vec<ModelMetadata>)]) {
     let mut file = CacheFile::read(path);
-    file.take(provider);
-    file.providers.push(CachedProvider {
-        id: provider.to_owned(),
-        models: fetched.to_vec(),
-    });
+    for (provider, fetched) in updates {
+        file.take(provider);
+        file.providers.push(CachedProvider {
+            id: (*provider).to_owned(),
+            models: fetched.clone(),
+        });
+    }
     if let Err(e) = file.write(path) {
         log::warn!("sakanacode: can't write {}: {e}", path.display());
     }
@@ -459,12 +504,17 @@ mod tests {
         let mut store = BTreeMap::new();
         let mut sakana_shared = model("shared");
         sakana_shared.context_window = Some(128_000);
+        let mut slashed = model("Qwen/Qwen3-Coder");
+        slashed.context_window = Some(256_000);
         let mut minimax_shared = model("shared");
         minimax_shared.context_window = Some(512_000);
-        store.insert("sakana".to_owned(), vec![model("fugu-max"), sakana_shared]);
+        store.insert(
+            "sakana".to_owned(),
+            vec![model("fugu-max"), sakana_shared, slashed.clone()],
+        );
         store.insert(
             "minimax-cn".to_owned(),
-            vec![model("MiniMax-M4"), minimax_shared],
+            vec![model("MiniMax-M4"), minimax_shared, slashed],
         );
 
         assert_eq!(
@@ -487,6 +537,44 @@ mod tests {
         assert_eq!(
             lookup_in(&store, "sakana", "minimax-cn/shared").and_then(|m| m.context_window),
             Some(512_000)
+        );
+
+        // Regression test: bare wire ids containing `/` still match the default
+        // provider, and canonical `provider/org/model` matches the named provider.
+        assert_eq!(
+            lookup_in(&store, "sakana", "Qwen/Qwen3-Coder").and_then(|m| m.context_window),
+            Some(256_000)
+        );
+        assert_eq!(
+            lookup_in(&store, "sakana", "minimax-cn/Qwen/Qwen3-Coder")
+                .and_then(|m| m.context_window),
+            Some(256_000)
+        );
+
+        let providers: Vec<Provider> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "sakana",
+                "base_url": "https://api.sakana.ai/v1",
+                "reasoning_efforts": ["high", "xhigh"]
+            },
+            {
+                "id": "minimax-cn",
+                "base_url": "https://api.minimaxi.com/v1",
+                "reasoning_efforts": []
+            }
+        ]))
+        .unwrap();
+        assert_eq!(
+            reasoning_efforts_in(&providers, &store, "Qwen/Qwen3-Coder"),
+            vec!["high", "xhigh"]
+        );
+        assert_eq!(
+            reasoning_efforts_in(&providers, &store, "minimax-cn/Qwen/Qwen3-Coder"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            reasoning_efforts_in(&providers, &store, "unknown-provider/foo"),
+            Vec::<String>::new()
         );
     }
 
@@ -542,7 +630,8 @@ mod tests {
         let mut store = BTreeMap::new();
         store.insert("sakana".to_owned(), vec![model("fugu-max")]);
 
-        let canonical = apply_refresh_results(&mut store, results, Some(&cache));
+        let (canonical, updates) = apply_refresh_results(&mut store, results);
+        save_many(&cache, &updates);
         assert_eq!(
             canonical,
             vec!["sakana/fugu-max", "minimax-cn/MiniMax-M4"],

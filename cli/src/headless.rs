@@ -158,7 +158,7 @@ async fn run_inner(
         eprintln!("model: {model}");
         let base_url = providers::resolve_model(&model)
             .map(|(provider, _)| provider.resolved_base_url())
-            .unwrap_or_else(|| providers::active().resolved_base_url());
+            .unwrap_or_else(|| "<unknown provider>".to_owned());
         eprintln!("base url: {base_url}");
         eprintln!("engine: {engine_label}");
         eprintln!("sandbox: {}", mode_word(mode));

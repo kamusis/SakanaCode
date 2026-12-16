@@ -371,19 +371,36 @@ impl Provider {
     /// Resolve this provider's API key and where it came from:
     /// 1. Configured environment variable (`env_keys.api_key`),
     /// 2. Per-provider entry in the credential vault (`provider/<id>`),
-    /// 3. For the default / Sakana provider, the system key saved by `sakana login`.
+    /// 3. For the Sakana / bundled default provider only, the system key saved
+    ///    by `sakana login`.
     pub fn resolve_api_key_with_source(&self) -> Option<(String, ApiKeySource)> {
-        if let Some(key) = self.api_key_from_env() {
+        self.resolve_api_key_with_source_in(
+            || self.api_key_from_env(),
+            || crate::credentials::get("provider", &self.id),
+            crate::credentials::load_api_key,
+        )
+    }
+
+    fn resolve_api_key_with_source_in(
+        &self,
+        from_env: impl FnOnce() -> Option<String>,
+        from_vault: impl FnOnce() -> Option<String>,
+        from_system_login: impl FnOnce() -> Option<String>,
+    ) -> Option<(String, ApiKeySource)> {
+        if let Some(key) = from_env()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
             return Some((key, ApiKeySource::Env));
         }
-        if let Some(key) = crate::credentials::get("provider", &self.id)
+        if let Some(key) = from_vault()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
         {
             return Some((key, ApiKeySource::Vault));
         }
         if self.uses_system_login_key() {
-            if let Some(key) = crate::credentials::load_api_key()
+            if let Some(key) = from_system_login()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
             {
@@ -398,8 +415,12 @@ impl Provider {
         self.resolve_api_key_with_source().map(|(key, _)| key)
     }
 
+    /// Only Sakana login providers (or the bundled default provider id) may
+    /// fall back to the legacy `system/api_key` saved by `sakana login`.
+    /// Disabling the bundled provider must never leak `system/api_key` to a
+    /// third-party provider that becomes `all()[0]`.
     fn uses_system_login_key(&self) -> bool {
-        matches!(self.login, Login::Sakana { .. }) || self.id == active().id
+        matches!(self.login, Login::Sakana { .. }) || self.id == bundled_default_id()
     }
 
     /// Return the user's quota, as reported by this provider.
@@ -428,6 +449,20 @@ pub fn all() -> &'static [Provider] {
     &ALL
 }
 
+/// The bundled default provider's id (`sakana`), independent of user overrides
+/// or `disabled: true`.
+fn bundled_default_id() -> &'static str {
+    static ID: LazyLock<String> = LazyLock::new(|| {
+        parse_providers_file(BUNDLED_FILE)
+            .expect("bundled providers.json parses")
+            .into_iter()
+            .next()
+            .expect("bundled providers.json lists at least one provider")
+            .id
+    });
+    &ID
+}
+
 /// The active (default) provider, read once per process.
 pub fn active() -> &'static Provider {
     &all()[0]
@@ -436,11 +471,6 @@ pub fn active() -> &'static Provider {
 /// The default provider id (used when a model spec has no `provider/` prefix).
 pub fn default_provider_id() -> &'static str {
     &active().id
-}
-
-/// Look up an enabled provider by its `id`.
-pub fn by_id(id: &str) -> Option<&'static Provider> {
-    all().iter().find(|provider| provider.id == id)
 }
 
 /// Split a model spec into `(Option<provider_id>, wire_model_id)`.
@@ -463,7 +493,7 @@ pub fn canonical_model_id(provider_id: &str, wire_model_id: &str) -> String {
 
 /// Normalize a model spec into canonical `provider/model` form using the given
 /// default provider id for bare specs.
-pub fn canonicalize_with_default(spec: &str, default_provider: &str) -> String {
+fn canonicalize_with_default(spec: &str, default_provider: &str) -> String {
     let trimmed = spec.trim();
     match split_model_spec(trimmed) {
         (Some(_), _) => trimmed.to_owned(),
@@ -705,6 +735,54 @@ mod tests {
             ]}"#,
         );
         assert!(load_all_from(BUNDLED_FILE, Some(&all_disabled)).is_err());
+    }
+
+    /// Regression test: disabling bundled `sakana` makes a third-party provider
+    /// the first entry, which must NEVER inherit the legacy `system/api_key`.
+    #[test]
+    fn disabling_sakana_never_leaks_system_login_key_to_third_party_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let disable_sakana = write(
+            &dir,
+            r#"{"providers": [
+                {"id": "sakana", "base_url": "https://api.sakana.ai/v1", "reasoning_efforts": [], "disabled": true},
+                {"id": "minimax-cn", "base_url": "https://api.minimaxi.com/v1", "reasoning_efforts": []}
+            ]}"#,
+        );
+        let providers = load_all_from(BUNDLED_FILE, Some(&disable_sakana)).unwrap();
+        assert_eq!(providers[0].id, "minimax-cn");
+        assert!(
+            !providers[0].uses_system_login_key(),
+            "third-party provider must not inherit system/api_key"
+        );
+        assert_eq!(
+            providers[0].resolve_api_key_with_source_in(
+                || None,
+                || None,
+                || Some("sk-SAKANA-LOGIN-SECRET".to_owned()),
+            ),
+            None
+        );
+        // Its own vault key or env key still resolves normally.
+        assert_eq!(
+            providers[0].resolve_api_key_with_source_in(
+                || None,
+                || Some("sk-minimax-vault".to_owned()),
+                || Some("sk-SAKANA-LOGIN-SECRET".to_owned()),
+            ),
+            Some(("sk-minimax-vault".to_owned(), ApiKeySource::Vault))
+        );
+
+        // Bundled `sakana` itself still falls back to `system/api_key`.
+        let sakana = parse_first_provider(BUNDLED_FILE).unwrap();
+        assert_eq!(
+            sakana.resolve_api_key_with_source_in(
+                || None,
+                || None,
+                || Some("sk-SAKANA-LOGIN-SECRET".to_owned()),
+            ),
+            Some(("sk-SAKANA-LOGIN-SECRET".to_owned(), ApiKeySource::Login))
+        );
     }
 
     #[test]

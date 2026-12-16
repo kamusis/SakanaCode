@@ -40,6 +40,17 @@ pub(super) fn run(app: &mut App, args: &str) {
         return;
     }
 
+    if let Some(known) = &app.known_models {
+        if !known
+            .iter()
+            .any(|m| providers::same_model_spec(m, &canonical))
+        {
+            app.note(format!(
+                "· `{canonical}` is not in the discovered model list — switching anyway"
+            ));
+        }
+    }
+
     let offered = model_catalog::reasoning_efforts(&canonical);
     let effort = app
         .effort
