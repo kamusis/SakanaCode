@@ -913,7 +913,7 @@ fn policy_preopens(policy: &Policy, _cwd: &Path) -> Vec<Preopen> {
     policy
         .write_mounts()
         .into_iter()
-        .map(|(path, writable)| Preopen { path, writable })
+        .map(|(path, writable)| Preopen::new(path, writable))
         .collect()
 }
 
@@ -1250,10 +1250,7 @@ pub fn run_host_tool(
             serde_json::json!({ "cwd": root, "writable_roots": [root] }),
         );
     }
-    let preopens = [Preopen {
-        path: dir.clone(),
-        writable: true,
-    }];
+    let preopens = [Preopen::new(dir.clone(), true)];
     module.invoke_with_preopens(
         tool,
         &args.to_string(),
@@ -1624,31 +1621,13 @@ mod tests {
         let elsewhere = Path::new("/somewhere/else");
 
         let mounts = policy_preopens(&Policy::workspace_write([ws.clone()]), elsewhere);
-        assert_eq!(
-            mounts,
-            vec![Preopen {
-                path: ws.clone(),
-                writable: true
-            }]
-        );
+        assert_eq!(mounts, vec![Preopen::new(ws.clone(), true)]);
 
         let mounts = policy_preopens(&Policy::read_only([ws.clone()]), elsewhere);
-        assert_eq!(
-            mounts,
-            vec![Preopen {
-                path: ws.clone(),
-                writable: false
-            }]
-        );
+        assert_eq!(mounts, vec![Preopen::new(ws.clone(), false)]);
 
         let mounts = policy_preopens(&Policy::full_access(), elsewhere);
-        assert_eq!(
-            mounts,
-            vec![Preopen {
-                path: PathBuf::from("/"),
-                writable: true
-            }]
-        );
+        assert_eq!(mounts, vec![Preopen::new(PathBuf::from("/"), true)]);
         drop(std::fs::remove_dir_all(&ws));
     }
     #[test]

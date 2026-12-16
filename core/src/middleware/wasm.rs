@@ -1,8 +1,9 @@
 //! WASM implementation of middleware
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use semver::Version;
@@ -31,10 +32,12 @@ use crate::constants::wasm_runtime::MAX_OUTPUT_BYTES as DEFAULT_MAX_OUTPUT_BYTES
 use crate::constants::wasm_runtime::MEMORY_MB as DEFAULT_MEMORY_MB;
 use crate::constants::wasm_runtime::TIMEOUT_MS as DEFAULT_TIMEOUT_MS;
 use crate::middleware::runtime::MiddlewareTurnContext;
+use crate::pathutils::resolve_symlinks;
+use crate::policy::overlaps_secret_subpath;
 use crate::wasm_runtime::{
     build_default_linker, default_wasi_view_impls, load_embedded_wasm_component,
     load_wasm_component, run_wasm_with_deadline_async, shared_engine, store_limits,
-    wasm_module_log, ManifestError, WasiResources, WasmManifest, WasmManifestHeader,
+    wasm_module_log, ManifestError, Preopen, WasiResources, WasmManifest, WasmManifestHeader,
 };
 
 fn middleware_home_dir() -> Option<PathBuf> {
@@ -220,6 +223,12 @@ impl Impl {
         );
         let linker = build_default_linker!(async, MiddlewareModule, self.manifest.links())
             .map_err(InvokeError::linker_error)?;
+        let wasi_resources = if self.manifest.links().wasi {
+            let preopens = middleware_preopens(roots);
+            WasiResources::with_preopens(self.manifest.links(), &preopens)
+        } else {
+            WasiResources::with_preopen_roots(self.manifest.links(), &[])
+        };
         let mut store = Store::new(
             &shared_engine(),
             HostState {
@@ -228,7 +237,7 @@ impl Impl {
                 limits,
                 parameters_json: self.parameters_json(),
                 state,
-                wasi_resources: WasiResources::with_preopen_roots(self.manifest.links(), roots),
+                wasi_resources,
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -436,6 +445,125 @@ impl Impl {
         })
         .join()
         .map_err(|_| ModuleLoadError::link("link.verify_panicked", "verification panicked"))?
+    }
+}
+
+const SKILL_FILE: &str = "SKILL.md";
+const SKILLS_SUBDIRS: &[&str] = &[".sakana/skills", ".agents/skills"];
+
+/// Build WASI preopens for a middleware invocation: the base `roots` plus
+/// read-only mounts for symlinked skill directories under them.
+///
+/// WASI (`cap-std`) forbids following symlinks that escape a preopened
+/// directory, which would hide skills installed as symlinks (e.g. under
+/// `~/.agents/skills/<name>`). Mounting each validated target directory at its
+/// lexical symlink path keeps skill discovery working without weakening
+/// symlink confinement.
+fn middleware_preopens(roots: &[PathBuf]) -> Vec<Preopen> {
+    let resolved_home = dirs::home_dir().and_then(|home| resolve_symlinks(&home));
+    middleware_preopens_with_home(roots, resolved_home.as_deref())
+}
+
+fn middleware_preopens_with_home(roots: &[PathBuf], resolved_home: Option<&Path>) -> Vec<Preopen> {
+    let mut preopens: Vec<Preopen> = roots
+        .iter()
+        .map(|root| Preopen::new(root.clone(), false))
+        .collect();
+    let mut seen_skills_dirs = BTreeSet::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for skills_dir in candidate_skills_dirs(root) {
+            if !seen_skills_dirs.insert(skills_dir.clone()) || !skills_dir.is_dir() {
+                continue;
+            }
+            collect_symlinked_skills(root, &skills_dir, resolved_home, &mut preopens);
+        }
+    }
+    preopens
+}
+
+fn candidate_skills_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(SKILLS_SUBDIRS.len() + 1);
+    if matches!(
+        root.file_name().and_then(OsStr::to_str),
+        Some(".sakana" | ".agents")
+    ) {
+        dirs.push(root.join("skills"));
+    }
+    for sub in SKILLS_SUBDIRS {
+        dirs.push(root.join(sub));
+    }
+    dirs
+}
+
+fn has_symlink_below(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        current.push(component);
+        if std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_skill_target(target: &Path, resolved_home: Option<&Path>) -> bool {
+    resolved_home.is_none_or(|home| !overlaps_secret_subpath(target, home))
+}
+
+fn dir_contains_any_skill(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.is_dir() && path.join(SKILL_FILE).is_file()
+    })
+}
+
+fn collect_symlinked_skills(
+    root: &Path,
+    skills_dir: &Path,
+    resolved_home: Option<&Path>,
+    preopens: &mut Vec<Preopen>,
+) {
+    if has_symlink_below(root, skills_dir) {
+        let Some(target) = resolve_symlinks(skills_dir).filter(|target| {
+            target.is_dir()
+                && is_safe_skill_target(target, resolved_home)
+                && dir_contains_any_skill(target)
+        }) else {
+            return;
+        };
+        preopens.push(Preopen::read_only_alias(target, skills_dir.to_path_buf()));
+    }
+
+    let Ok(entries) = std::fs::read_dir(skills_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_symlink = entry
+            .file_type()
+            .is_ok_and(|file_type| file_type.is_symlink());
+        if !is_symlink {
+            continue;
+        }
+        let guest_path = skills_dir.join(entry.file_name());
+        let Some(target) = resolve_symlinks(&guest_path) else {
+            continue;
+        };
+        if !target.is_dir()
+            || !target.join(SKILL_FILE).is_file()
+            || !is_safe_skill_target(&target, resolved_home)
+        {
+            continue;
+        }
+        preopens.push(Preopen::read_only_alias(target, guest_path));
     }
 }
 
@@ -771,5 +899,116 @@ message = "hello"
             serde_json::json!({"blob": "x".repeat(MAX_STATE_BYTES + 1)}),
         ));
         assert_eq!(state, serde_json::json!({"count": 2}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn middleware_preopens_mounts_symlinked_skills_for_home_and_project_roots() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let cwd = root.join("project");
+        let ext = root.join("external");
+
+        let user_skill_target = ext.join("axon/my-skill");
+        std::fs::create_dir_all(&user_skill_target).unwrap();
+        std::fs::write(
+            user_skill_target.join("SKILL.md"),
+            "---\nname: my-skill\n---\n",
+        )
+        .unwrap();
+
+        let home_agents = home.join(".agents");
+        std::fs::create_dir_all(home_agents.join("skills")).unwrap();
+        let user_skill_link = home_agents.join("skills/my-skill");
+        symlink(&user_skill_target, &user_skill_link).unwrap();
+
+        // Relative symlink chain under project root.
+        let rel_target = ext.join("rel-skill");
+        std::fs::create_dir_all(&rel_target).unwrap();
+        std::fs::write(rel_target.join("SKILL.md"), "---\nname: rel-skill\n---\n").unwrap();
+        let intermediate = ext.join("rel-hop");
+        symlink(&rel_target, &intermediate).unwrap();
+        std::fs::create_dir_all(cwd.join(".agents/skills")).unwrap();
+        let rel_link = cwd.join(".agents/skills/rel-skill");
+        symlink("../../../external/rel-hop", &rel_link).unwrap();
+
+        // Symlinked `.sakana` container under project root.
+        let linked_sakana_skills = ext.join("sakana-container/skills");
+        std::fs::create_dir_all(linked_sakana_skills.join("inside")).unwrap();
+        std::fs::write(
+            linked_sakana_skills.join("inside/SKILL.md"),
+            "---\nname: inside\n---\n",
+        )
+        .unwrap();
+        symlink(ext.join("sakana-container"), cwd.join(".sakana")).unwrap();
+
+        let preopens = middleware_preopens_with_home(&[cwd.clone(), home_agents], Some(&home));
+
+        assert!(
+            preopens.contains(&Preopen::read_only_alias(
+                user_skill_target,
+                user_skill_link
+            )),
+            "{preopens:?}"
+        );
+        assert!(
+            preopens.contains(&Preopen::read_only_alias(rel_target, rel_link)),
+            "{preopens:?}"
+        );
+        assert!(
+            preopens.contains(&Preopen::read_only_alias(
+                linked_sakana_skills,
+                cwd.join(".sakana/skills")
+            )),
+            "{preopens:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn middleware_preopens_skips_non_skills_broken_links_and_secret_paths() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let cwd = root.join("project");
+        let skills_dir = cwd.join(".agents/skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+
+        // Directory without SKILL.md must not be preopened.
+        let not_a_skill = root.join("plain-dir");
+        std::fs::create_dir_all(&not_a_skill).unwrap();
+        symlink(&not_a_skill, skills_dir.join("plain")).unwrap();
+
+        // Regular file symlink, broken symlink, and symlink loop must be skipped.
+        let file = root.join("note.txt");
+        std::fs::write(&file, "hi").unwrap();
+        symlink(&file, skills_dir.join("file-link")).unwrap();
+        symlink(root.join("does-not-exist"), skills_dir.join("broken")).unwrap();
+        symlink(skills_dir.join("loop-b"), skills_dir.join("loop-a")).unwrap();
+        symlink(skills_dir.join("loop-a"), skills_dir.join("loop-b")).unwrap();
+
+        // Secret directories (and ancestors of secrets) must never be preopened,
+        // even if a SKILL.md exists inside them.
+        for secret in [".aws", ".ssh", ".sakana", ".config"] {
+            let dir = home.join(secret);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "---\nname: leak\n---\n").unwrap();
+            symlink(&dir, skills_dir.join(format!("leak-{secret}"))).unwrap();
+        }
+        std::fs::write(home.join("SKILL.md"), "---\nname: home\n---\n").unwrap();
+        symlink(&home, skills_dir.join("leak-home")).unwrap();
+        symlink(Path::new("/"), skills_dir.join("leak-root")).unwrap();
+
+        // A symlinked skills container pointing at a secret or empty/non-skill dir is skipped.
+        std::fs::create_dir_all(cwd.join(".sakana")).unwrap();
+        symlink(&not_a_skill, cwd.join(".sakana/skills")).unwrap();
+
+        let preopens = middleware_preopens_with_home(std::slice::from_ref(&cwd), Some(&home));
+        assert_eq!(preopens, vec![Preopen::new(cwd, false)]);
     }
 }

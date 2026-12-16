@@ -483,6 +483,98 @@ enabled = true
         assert!(completed, "turn did not emit TurnComplete");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wasm_skills_loader_discovers_and_reads_symlinked_skills() {
+        init_test_logger();
+        let advertised = "- `linked`: A symlinked skill outside the workspace.";
+        let unique_body = "UNIQUE_SYMLINKED_SKILL_INSTRUCTIONS_42";
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(move |request: &Request| {
+                let Ok(body) = request.body_json::<Value>() else {
+                    return false;
+                };
+                let has_tool_output = body["input"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["type"] == "function_call_output"
+                            && message["output"]
+                                .as_str()
+                                .is_some_and(|out| out.contains(unique_body))
+                    })
+                });
+                request_has_message_containing(request, "system", advertised)
+                    && request_declares_tool(request, "read_skill")
+                    && has_tool_output
+            })
+            .respond_with(completion_response("ok"))
+            .up_to_n_times(1)
+            .expect(1)
+            .named("request carries symlinked skill index and read_skill body")
+            .mount(&server)
+            .await;
+
+        let cwd_guard = tempfile::tempdir().unwrap();
+        let external_guard = tempfile::tempdir().unwrap();
+        let cwd = cwd_guard.path().to_path_buf();
+
+        let target_dir = external_guard.path().join("external-skills/linked");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(
+            target_dir.join("SKILL.md"),
+            format!(
+                "---\nname: linked\ndescription: A symlinked skill outside the workspace.\n---\n{unique_body}"
+            ),
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(cwd.join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(&target_dir, cwd.join(".agents/skills/linked")).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = test_session(
+            LlmClient::new_http(server.uri(), "test-key", "test-model"),
+            cwd,
+            "symlink-skills-loader-e2e-session",
+            tx,
+        );
+
+        run_turn(
+            &session,
+            "turn-1",
+            &crate::protocol::UserInputPayload::new("/linked").with_is_cmd(true),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        let mut completed = false;
+        while let Ok(event) = rx.try_recv() {
+            match event.msg {
+                EventMsg::Error { message, .. } => panic!("turn failed: {message}"),
+                EventMsg::TurnComplete => completed = true,
+                EventMsg::TurnStarted
+                | EventMsg::AgentMessageDelta { .. }
+                | EventMsg::AgentMessage { .. }
+                | EventMsg::ReasoningSummaryDelta { .. }
+                | EventMsg::WebSearchCall { .. }
+                | EventMsg::ToolCallBegin { .. }
+                | EventMsg::ToolCallEnd { .. }
+                | EventMsg::QueueMessageState { .. }
+                | EventMsg::Compacted { .. }
+                | EventMsg::TitleUpdated { .. }
+                | EventMsg::TokenUsage { .. }
+                | EventMsg::StreamRetry { .. }
+                | EventMsg::AutoContinuation { .. }
+                | EventMsg::AutoContinuationDropped { .. }
+                | EventMsg::UserMessage(_)
+                | EventMsg::TurnAborted => {}
+            }
+        }
+        assert!(completed, "turn did not emit TurnComplete");
+    }
+
     async fn mount_completion_mock(server: &MockServer, expected_context: String) {
         let mock_name = format!("chat completion with {expected_context}");
         Mock::given(method("POST"))
