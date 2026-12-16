@@ -1,11 +1,11 @@
-//! The model provider: the first entry of `~/.sakana/providers.json`, or the
-//! bundled default when that file is missing.
+//! Model providers: bundled defaults merged with `~/.sakana/providers.json`.
 //!
-//! The app never writes that file, so a change to the bundled default still
-//! reaches everyone who didn't make one.
+//! The app never writes that file, so updates to bundled providers still
+//! reach everyone who did not override them. User entries with the same `id`
+//! override the bundled entry in place; new entries are appended.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -50,6 +50,21 @@ enum ModelListOp {
         #[serde(default)]
         extra_headers: Vec<(String, String)>,
     },
+    Static {
+        #[serde(default)]
+        models: Vec<ModelMetadata>,
+    },
+}
+
+/// Where a provider's API key was resolved from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApiKeySource {
+    /// Configured environment variable (e.g. `SAKANA_API_KEY`, `MINIMAX_API_KEY`).
+    Env,
+    /// Per-provider entry in the credential vault (`provider/<id>`).
+    Vault,
+    /// System key saved by `sakana login` (`system/api_key`).
+    Login,
 }
 
 impl Default for ModelListOp {
@@ -156,6 +171,12 @@ pub struct Provider {
     /// Method for querying the user's quota.
     #[serde(default)]
     quota: QuotaMethod,
+    /// If true, exclude this provider from the active provider list.
+    #[serde(default)]
+    pub disabled: bool,
+    /// Optional per-provider default for the `web_search` tool.
+    #[serde(default)]
+    pub web_search: Option<bool>,
 }
 
 impl Provider {
@@ -197,6 +218,39 @@ impl Provider {
         match &self.model_list {
             ModelListOp::ModelsApi { extra_headers } => {
                 self.list_models_by_models_api(api_key, extra_headers).await
+            }
+            ModelListOp::Static { models } => Ok(self.apply_overrides_to_static(models)),
+        }
+    }
+
+    fn apply_overrides_to_static(&self, raw: &[ModelMetadata]) -> Vec<ModelMetadata> {
+        let mut models = Vec::with_capacity(raw.len());
+        for entry in raw {
+            let Ok(mut value) = serde_json::to_value(entry) else {
+                continue;
+            };
+            self.apply_model_override(&mut value);
+            if let Ok(model) = ModelMetadata::from_json_value(value) {
+                if !model.id.is_empty()
+                    && !model.disabled
+                    && !models.iter().any(|m: &ModelMetadata| m.id == model.id)
+                {
+                    models.push(model);
+                }
+            }
+        }
+        models
+    }
+
+    fn apply_model_override(&self, value: &mut serde_json::Value) {
+        let updates = value
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| self.model_override.get(id.trim()))
+            .and_then(serde_json::Value::as_object);
+        if let (Some(base), Some(updates)) = (value.as_object_mut(), updates) {
+            for (key, replacement) in updates {
+                base.insert(key.clone(), replacement.clone());
             }
         }
     }
@@ -247,16 +301,7 @@ impl Provider {
 
         let mut models: Vec<ModelMetadata> = Vec::with_capacity(parsed.data.len());
         for mut value in parsed.data {
-            let updates = value
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|id| self.model_override.get(id.trim()))
-                .and_then(serde_json::Value::as_object);
-            if let (Some(base), Some(updates)) = (value.as_object_mut(), updates) {
-                for (key, replacement) in updates {
-                    base.insert(key.clone(), replacement.clone());
-                }
-            }
+            self.apply_model_override(&mut value);
             let model = ModelMetadata::from_json_value(value)
                 .map_err(|e| LlmError::Transport(format!("list models: bad response: {e}")))?;
             if !model.id.is_empty() && !model.disabled && !models.iter().any(|m| m.id == model.id) {
@@ -308,6 +353,11 @@ impl Provider {
         }
     }
 
+    /// Return the configured environment variable name for this provider's API key.
+    pub fn api_key_env_name(&self) -> Option<&str> {
+        self.env_keys.api_key.as_deref()
+    }
+
     /// Return API key from the environment variable, if configured.
     pub fn api_key_from_env(&self) -> Option<String> {
         self.env_keys
@@ -316,6 +366,40 @@ impl Provider {
             .and_then(|k| std::env::var(k).ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
+    }
+
+    /// Resolve this provider's API key and where it came from:
+    /// 1. Configured environment variable (`env_keys.api_key`),
+    /// 2. Per-provider entry in the credential vault (`provider/<id>`),
+    /// 3. For the default / Sakana provider, the system key saved by `sakana login`.
+    pub fn resolve_api_key_with_source(&self) -> Option<(String, ApiKeySource)> {
+        if let Some(key) = self.api_key_from_env() {
+            return Some((key, ApiKeySource::Env));
+        }
+        if let Some(key) = crate::credentials::get("provider", &self.id)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            return Some((key, ApiKeySource::Vault));
+        }
+        if self.uses_system_login_key() {
+            if let Some(key) = crate::credentials::load_api_key()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
+                return Some((key, ApiKeySource::Login));
+            }
+        }
+        None
+    }
+
+    /// Resolve this provider's API key from env or credential storage.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        self.resolve_api_key_with_source().map(|(key, _)| key)
+    }
+
+    fn uses_system_login_key(&self) -> bool {
+        matches!(self.login, Login::Sakana { .. }) || self.id == active().id
     }
 
     /// Return the user's quota, as reported by this provider.
@@ -333,16 +417,93 @@ impl Provider {
     }
 }
 
-/// The active provider, read once per process.
-pub fn active() -> &'static Provider {
-    static ACTIVE: LazyLock<Provider> = LazyLock::new(|| {
-        file_path()
-            .and_then(|path| first_provider(&path).ok())
-            .unwrap_or_else(|| {
-                parse_first_provider(BUNDLED_FILE).expect("bundled providers.json parses")
-            })
+/// All enabled providers (bundled merged with `~/.sakana/providers.json`),
+/// read once per process.
+pub fn all() -> &'static [Provider] {
+    static ALL: LazyLock<Vec<Provider>> = LazyLock::new(|| {
+        load_all_from(BUNDLED_FILE, file_path().as_deref()).unwrap_or_else(|_| {
+            parse_providers_file(BUNDLED_FILE).expect("bundled providers.json parses")
+        })
     });
-    &ACTIVE
+    &ALL
+}
+
+/// The active (default) provider, read once per process.
+pub fn active() -> &'static Provider {
+    &all()[0]
+}
+
+/// The default provider id (used when a model spec has no `provider/` prefix).
+pub fn default_provider_id() -> &'static str {
+    &active().id
+}
+
+/// Look up an enabled provider by its `id`.
+pub fn by_id(id: &str) -> Option<&'static Provider> {
+    all().iter().find(|provider| provider.id == id)
+}
+
+/// Split a model spec into `(Option<provider_id>, wire_model_id)`.
+///
+/// `"minimax-cn/MiniMax-M4"` -> `(Some("minimax-cn"), "MiniMax-M4")`.
+/// `"vllm/Qwen/Qwen3"` -> `(Some("vllm"), "Qwen/Qwen3")`.
+/// `"fugu-max"` -> `(None, "fugu-max")`.
+pub fn split_model_spec(spec: &str) -> (Option<&str>, &str) {
+    let trimmed = spec.trim();
+    match trimmed.split_once('/') {
+        Some((provider, model)) => (Some(provider), model),
+        None => (None, trimmed),
+    }
+}
+
+/// Format the canonical `provider/model` identifier.
+pub fn canonical_model_id(provider_id: &str, wire_model_id: &str) -> String {
+    format!("{provider_id}/{wire_model_id}")
+}
+
+/// Normalize a model spec into canonical `provider/model` form using the given
+/// default provider id for bare specs.
+pub fn canonicalize_with_default(spec: &str, default_provider: &str) -> String {
+    let trimmed = spec.trim();
+    match split_model_spec(trimmed) {
+        (Some(_), _) => trimmed.to_owned(),
+        (None, "") => String::new(),
+        (None, model) => canonical_model_id(default_provider, model),
+    }
+}
+
+/// Normalize a bare model spec (e.g. `"fugu-max"`) to canonical
+/// `"<default_provider>/fugu-max"`. Already-qualified specs stay as-is.
+pub fn canonicalize_model_id(spec: &str) -> String {
+    canonicalize_with_default(spec, default_provider_id())
+}
+
+/// Whether two model specs refer to the same `(provider, wire_model)` pair.
+pub fn same_model_spec(a: &str, b: &str) -> bool {
+    canonicalize_model_id(a) == canonicalize_model_id(b)
+}
+
+/// Resolve a model spec against `providers`:
+/// - `"provider/model"` looks up `provider` explicitly (returns `None` if unknown or `model` is empty).
+/// - Bare `"model"` resolves to `providers.first()` (returns `None` if `model` is empty).
+pub fn resolve_provider_and_model<'p, 's>(
+    providers: &'p [Provider],
+    spec: &'s str,
+) -> Option<(&'p Provider, &'s str)> {
+    let (provider_id, model_id) = split_model_spec(spec);
+    if model_id.is_empty() {
+        return None;
+    }
+    let provider = match provider_id {
+        Some(id) => providers.iter().find(|p| p.id == id)?,
+        None => providers.first()?,
+    };
+    Some((provider, model_id))
+}
+
+/// Resolve a model spec against all enabled providers.
+pub fn resolve_model(spec: &str) -> Option<(&'static Provider, &str)> {
+    resolve_provider_and_model(all(), spec)
 }
 
 /// The API-key variables of every provider in the user's file and the bundled
@@ -381,7 +542,7 @@ fn file_path() -> Option<PathBuf> {
 
 fn check_at(path: &Path) -> anyhow::Result<()> {
     if path.exists() {
-        first_provider(path).with_context(|| {
+        load_all_from(BUNDLED_FILE, Some(path)).with_context(|| {
             format!(
                 "can't use {} (fix or delete it, then restart)",
                 path.display()
@@ -391,17 +552,63 @@ fn check_at(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The first entry of the file at `path`.
-fn first_provider(path: &Path) -> anyhow::Result<Provider> {
-    parse_first_provider(&std::fs::read_to_string(path)?)
+/// Load bundled providers and, when `user_path` exists, merge its entries on top.
+fn load_all_from(bundled_text: &str, user_path: Option<&Path>) -> anyhow::Result<Vec<Provider>> {
+    let bundled = parse_providers_file(bundled_text)?;
+    let Some(path) = user_path.filter(|p| p.exists()) else {
+        let enabled: Vec<Provider> = bundled.into_iter().filter(|p| !p.disabled).collect();
+        anyhow::ensure!(!enabled.is_empty(), "it lists no enabled providers");
+        return Ok(enabled);
+    };
+    let user_text = std::fs::read_to_string(path)?;
+    let user = parse_providers_file(&user_text)?;
+    merge_providers(bundled, user)
 }
 
-fn parse_first_provider(text: &str) -> anyhow::Result<Provider> {
+/// Merge `user` providers onto `bundled`: same `id` overrides in place, new
+/// ids append in order, and entries marked `disabled: true` are dropped.
+fn merge_providers(
+    mut bundled: Vec<Provider>,
+    user: Vec<Provider>,
+) -> anyhow::Result<Vec<Provider>> {
+    for provider in user {
+        if let Some(existing) = bundled.iter_mut().find(|p| p.id == provider.id) {
+            *existing = provider;
+        } else {
+            bundled.push(provider);
+        }
+    }
+    bundled.retain(|p| !p.disabled);
+    anyhow::ensure!(!bundled.is_empty(), "it lists no enabled providers");
+    Ok(bundled)
+}
+
+fn parse_providers_file(text: &str) -> anyhow::Result<Vec<Provider>> {
     let file: ProvidersFile = serde_json::from_str(text)?;
-    file.providers
-        .into_iter()
-        .next()
-        .context("it lists no providers")
+    anyhow::ensure!(!file.providers.is_empty(), "it lists no providers");
+    let mut seen = HashSet::with_capacity(file.providers.len());
+    for provider in &file.providers {
+        anyhow::ensure!(!provider.id.is_empty(), "provider id is empty");
+        anyhow::ensure!(
+            provider
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'/'),
+            "provider id {:?} may only contain printable ASCII without '/'",
+            provider.id
+        );
+        anyhow::ensure!(
+            seen.insert(provider.id.as_str()),
+            "duplicate provider id {:?}",
+            provider.id
+        );
+    }
+    Ok(file.providers)
+}
+
+#[cfg(test)]
+fn parse_first_provider(text: &str) -> anyhow::Result<Provider> {
+    Ok(parse_providers_file(text)?.into_iter().next().unwrap())
 }
 
 #[cfg(test)]
@@ -437,26 +644,144 @@ mod tests {
     }
 
     #[test]
-    fn first_entry_wins_and_bad_files_are_errors() {
+    fn user_providers_merge_with_bundled_and_bad_files_are_errors() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(first_provider(&dir.path().join("missing.json")).is_err());
-        assert!(first_provider(&write(&dir, "{ not json")).is_err());
-        assert!(first_provider(&write(&dir, r#"{"providers": []}"#)).is_err());
+        assert!(load_all_from(BUNDLED_FILE, Some(&write(&dir, "{ not json"))).is_err());
+        assert!(load_all_from(BUNDLED_FILE, Some(&write(&dir, r#"{"providers": []}"#))).is_err());
         let no_efforts =
             r#"{"providers": [{"id": "openai", "base_url": "https://api.openai.com/v1"}]}"#;
-        assert!(first_provider(&write(&dir, no_efforts)).is_err());
+        assert!(load_all_from(BUNDLED_FILE, Some(&write(&dir, no_efforts))).is_err());
+        let slashed_id = r#"{"providers": [{"id": "bad/id", "base_url": "https://x.invalid", "reasoning_efforts": []}]}"#;
+        assert!(load_all_from(BUNDLED_FILE, Some(&write(&dir, slashed_id))).is_err());
+        let dup_id = r#"{"providers": [
+            {"id": "dup", "base_url": "https://a.invalid", "reasoning_efforts": []},
+            {"id": "dup", "base_url": "https://b.invalid", "reasoning_efforts": []}
+        ]}"#;
+        assert!(load_all_from(BUNDLED_FILE, Some(&write(&dir, dup_id))).is_err());
 
+        // Appending a new provider keeps bundled `sakana` first.
         let path = write(
             &dir,
             r#"{"providers": [
-                {"id": "openai", "base_url": "https://api.openai.com/v1", "reasoning_efforts": []},
-                {"id": "sakana", "base_url": "https://api.sakana.ai/v1", "reasoning_efforts": ["high"]}
+                {"id": "minimax-cn", "base_url": "https://api.minimaxi.com/v1", "reasoning_efforts": [], "web_search": false}
             ]}"#,
         );
-        let provider = first_provider(&path).unwrap();
-        assert_eq!(provider.id, "openai");
-        assert_eq!(provider.base_url, "https://api.openai.com/v1");
-        assert!(provider.reasoning_efforts.is_empty());
+        let providers = load_all_from(BUNDLED_FILE, Some(&path)).unwrap();
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[0].id, "sakana");
+        assert_eq!(providers[1].id, "minimax-cn");
+        assert_eq!(providers[1].base_url, "https://api.minimaxi.com/v1");
+        assert_eq!(providers[1].web_search, Some(false));
+
+        // Same id overrides bundled entry in place; `disabled: true` hides it.
+        let override_path = write(
+            &dir,
+            r#"{"providers": [
+                {"id": "sakana", "base_url": "https://custom.sakana.test/v1", "reasoning_efforts": ["high"]},
+                {"id": "minimax-cn", "base_url": "https://api.minimaxi.com/v1", "reasoning_efforts": []}
+            ]}"#,
+        );
+        let providers = load_all_from(BUNDLED_FILE, Some(&override_path)).unwrap();
+        assert_eq!(providers[0].id, "sakana");
+        assert_eq!(providers[0].base_url, "https://custom.sakana.test/v1");
+        assert_eq!(providers[1].id, "minimax-cn");
+
+        let disable_sakana = write(
+            &dir,
+            r#"{"providers": [
+                {"id": "sakana", "base_url": "https://api.sakana.ai/v1", "reasoning_efforts": [], "disabled": true},
+                {"id": "minimax-cn", "base_url": "https://api.minimaxi.com/v1", "reasoning_efforts": []}
+            ]}"#,
+        );
+        let providers = load_all_from(BUNDLED_FILE, Some(&disable_sakana)).unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "minimax-cn");
+
+        // Disabling every provider is an error.
+        let all_disabled = write(
+            &dir,
+            r#"{"providers": [
+                {"id": "sakana", "base_url": "https://api.sakana.ai/v1", "reasoning_efforts": [], "disabled": true}
+            ]}"#,
+        );
+        assert!(load_all_from(BUNDLED_FILE, Some(&all_disabled)).is_err());
+    }
+
+    #[test]
+    fn model_spec_splitting_canonicalization_and_resolution() {
+        let providers = parse_providers_file(
+            r#"{"providers": [
+                {"id": "sakana", "base_url": "https://api.sakana.ai/v1", "reasoning_efforts": ["high"]},
+                {"id": "minimax-cn", "base_url": "https://api.minimaxi.com/v1", "reasoning_efforts": []},
+                {"id": "vllm", "base_url": "http://localhost:8000/v1", "reasoning_efforts": []}
+            ]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(split_model_spec("fugu-max"), (None, "fugu-max"));
+        assert_eq!(
+            split_model_spec("minimax-cn/MiniMax-M4"),
+            (Some("minimax-cn"), "MiniMax-M4")
+        );
+        assert_eq!(
+            split_model_spec("vllm/Qwen/Qwen3-Coder"),
+            (Some("vllm"), "Qwen/Qwen3-Coder")
+        );
+
+        assert_eq!(
+            canonicalize_with_default("fugu-max", "sakana"),
+            "sakana/fugu-max"
+        );
+        assert_eq!(
+            canonicalize_with_default("minimax-cn/MiniMax-M4", "sakana"),
+            "minimax-cn/MiniMax-M4"
+        );
+
+        let (p, m) = resolve_provider_and_model(&providers, "fugu-max").unwrap();
+        assert_eq!((p.id.as_str(), m), ("sakana", "fugu-max"));
+
+        let (p, m) = resolve_provider_and_model(&providers, "sakana/fugu-max").unwrap();
+        assert_eq!((p.id.as_str(), m), ("sakana", "fugu-max"));
+
+        let (p, m) = resolve_provider_and_model(&providers, "minimax-cn/MiniMax-M4").unwrap();
+        assert_eq!((p.id.as_str(), m), ("minimax-cn", "MiniMax-M4"));
+
+        let (p, m) = resolve_provider_and_model(&providers, "vllm/Qwen/Qwen3-Coder").unwrap();
+        assert_eq!((p.id.as_str(), m), ("vllm", "Qwen/Qwen3-Coder"));
+
+        assert!(resolve_provider_and_model(&providers, "unknown/model").is_none());
+        assert!(resolve_provider_and_model(&providers, "minimax-cn/").is_none());
+        assert!(resolve_provider_and_model(&providers, "").is_none());
+    }
+
+    #[tokio::test]
+    async fn static_model_list_applies_overrides_without_network() {
+        let provider = parse_first_provider(
+            r#"{"providers": [{
+                "id": "custom",
+                "base_url": "https://never-called.invalid/v1",
+                "reasoning_efforts": [],
+                "model_override": {
+                    "m1": {"is_preferred": true},
+                    "m2": {"disabled": true}
+                },
+                "model_list": {
+                    "method": "static",
+                    "models": [
+                        {"id": "m1", "context_window": 200000},
+                        {"id": "m2"},
+                        {"id": "m3"}
+                    ]
+                }
+            }]}"#,
+        )
+        .unwrap();
+
+        let models = provider.list_models("").await.expect("static list");
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m1", "m3"]);
+        assert_eq!(models[0].is_preferred, Some(true));
+        assert_eq!(models[0].context_window, Some(200_000));
     }
 
     #[test]

@@ -67,11 +67,11 @@ impl ToolDefinitionSummary {
 }
 
 impl ModelMetadata {
-    /// Describe `id` with the active provider's catalog entry.
+    /// Describe `id` with the owning provider's catalog entry.
     fn from_catalog(id: &str) -> Option<Self> {
         let entry = crate::model_catalog::lookup(id)?;
         Some(Self {
-            id: id.to_owned(),
+            id: entry.id,
             context_window: entry.context_window.and_then(NonZeroU64::new),
             is_representative: entry.is_representative,
             is_preferred: entry.is_preferred,
@@ -87,15 +87,19 @@ impl MiddlewareContext {
     /// metadata that only contains `id` and `disabled == true`.
     pub(crate) fn with_model(mut self, client: &LlmClient) -> Self {
         let model_id = client.model_id();
+        let catalog_id = client.catalog_model_id();
         self.active_model = model_id.map(str::to_owned);
         self.active_model_metadata = model_id.map(|id| {
-            ModelMetadata::from_catalog(id).unwrap_or_else(|| ModelMetadata {
-                id: id.to_owned(),
-                context_window: None,
-                is_representative: None,
-                is_preferred: None,
-                disabled: true,
-            })
+            catalog_id
+                .as_deref()
+                .and_then(ModelMetadata::from_catalog)
+                .unwrap_or_else(|| ModelMetadata {
+                    id: id.to_owned(),
+                    context_window: None,
+                    is_representative: None,
+                    is_preferred: None,
+                    disabled: true,
+                })
         });
         self.reasoning_effort = client.reasoning_effort().map(str::to_owned);
         self

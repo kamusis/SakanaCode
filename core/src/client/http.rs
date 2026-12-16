@@ -30,6 +30,8 @@ pub struct Client {
     base_url: String,
     api_key: String,
     model: String,
+    /// Owning provider id when constructed via multi-provider resolution.
+    provider_id: Option<String>,
     /// `reasoning.effort` for every request; `None` omits the field and leaves
     /// the effort to the provider's default.
     reasoning_effort: Option<String>,
@@ -61,6 +63,7 @@ impl Client {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key: api_key.into(),
             model: model.into(),
+            provider_id: None,
             reasoning_effort: None,
             enable_web_search: true,
             metadata: BTreeMap::new(),
@@ -108,6 +111,17 @@ impl Client {
 
     pub fn model_id(&self) -> Option<&str> {
         Some(&self.model)
+    }
+
+    pub fn provider_id(&self) -> Option<&str> {
+        self.provider_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn with_provider_id(mut self, provider_id: &str) -> Self {
+        let trimmed = provider_id.trim();
+        self.provider_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
     }
 
     pub fn with_model(mut self, model: &str) -> Self {

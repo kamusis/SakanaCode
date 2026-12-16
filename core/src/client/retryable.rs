@@ -106,6 +106,17 @@ impl Retryable {
         self.inner.model_id()
     }
 
+    pub fn provider_id(&self) -> Option<&str> {
+        self.inner.provider_id()
+    }
+
+    pub fn with_provider_id(self, provider_id: &str) -> Self {
+        Self {
+            inner: Box::new(self.inner.with_provider_id(provider_id)),
+            ..self
+        }
+    }
+
     pub fn reasoning_effort(&self) -> Option<&str> {
         self.inner.reasoning_effort()
     }

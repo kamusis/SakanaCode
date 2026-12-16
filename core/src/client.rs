@@ -1,10 +1,9 @@
 //! Minimal OpenAI-compatible Responses API client with SSE streaming.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Context;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -145,6 +144,18 @@ impl LlmClient {
         }
     }
 
+    /// Record the owning provider id (for catalog lookups and session indexing).
+    #[must_use]
+    pub fn with_provider_id(self, provider_id: &str) -> Self {
+        match self {
+            Self::Http(imp) => Self::Http(imp.with_provider_id(provider_id)),
+            Self::Retryable(imp) => Self::Retryable(imp.with_provider_id(provider_id)),
+            Self::Null => self,
+            #[cfg(test)]
+            Self::Mock(_) => self,
+        }
+    }
+
     /// Bind prompt-cache routing to a conversation, including through retries.
     /// Cloning a client and rebinding it keeps the underlying connection pool.
     #[must_use]
@@ -170,9 +181,9 @@ impl LlmClient {
         }
     }
 
-    /// The model id this client targets, used for catalog lookups. `None`
-    /// means the client has no notion of a model (test doubles); wrappers
-    /// forward to the client they hold.
+    /// The wire model id this client sends in requests. `None` means the client
+    /// has no notion of a model (test doubles); wrappers forward to the client
+    /// they hold.
     pub fn model_id(&self) -> Option<&str> {
         match self {
             Self::Http(imp) => imp.model_id(),
@@ -181,6 +192,27 @@ impl LlmClient {
             #[cfg(test)]
             Self::Mock(_) => None,
         }
+    }
+
+    /// The owning provider id, when constructed via [`LlmClient::for_model`] or
+    /// [`LlmClient::with_provider_id`].
+    pub fn provider_id(&self) -> Option<&str> {
+        match self {
+            Self::Http(imp) => imp.provider_id(),
+            Self::Retryable(imp) => imp.provider_id(),
+            Self::Null => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
+    /// The model identifier to use for catalog lookups: canonical
+    /// `provider/model` when a provider id is bound, otherwise the wire model id.
+    pub fn catalog_model_id(&self) -> Option<Cow<'_, str>> {
+        let model = self.model_id()?;
+        Some(self.provider_id().map_or(Cow::Borrowed(model), |provider| {
+            Cow::Owned(crate::providers::canonical_model_id(provider, model))
+        }))
     }
 
     /// The model's reasoning effort.
@@ -220,19 +252,66 @@ impl LlmClient {
         }
     }
 
-    /// Build from env: SAKANA_BASE_URL (else the active provider's),
-    /// SAKANA_API_KEY, SAKANA_MODEL, and SAKANA_REASONING_EFFORT. Falls back
-    /// to the key saved by `sakana login`.
-    pub fn from_env() -> Result<Self, anyhow::Error> {
-        let provider = crate::providers::active();
+    /// Build a client targeting `model_spec` (`<provider>/<model>` or bare
+    /// `<model>` defaulting to the active provider), resolving the owning
+    /// provider's endpoint, API key, and optional `web_search` default.
+    pub fn for_model(model_spec: &str) -> Result<Self, anyhow::Error> {
+        Self::for_model_in(crate::providers::all(), model_spec, |provider| {
+            provider.resolve_api_key()
+        })
+    }
+
+    fn for_model_in(
+        providers: &[crate::providers::Provider],
+        model_spec: &str,
+        resolve_key: impl Fn(&crate::providers::Provider) -> Option<String>,
+    ) -> Result<Self, anyhow::Error> {
+        let (provider, wire_model) = crate::providers::resolve_provider_and_model(
+            providers, model_spec,
+        )
+        .ok_or_else(|| {
+            let (prefix, rest) = crate::providers::split_model_spec(model_spec);
+            if rest.is_empty() {
+                anyhow::anyhow!("invalid model {model_spec:?}: model name is empty")
+            } else if let Some(unknown) = prefix {
+                let configured: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+                anyhow::anyhow!(
+                    "unknown provider {unknown:?} (configured providers: {})",
+                    configured.join(", ")
+                )
+            } else {
+                anyhow::anyhow!("no provider configured for model {model_spec:?}")
+            }
+        })?;
         let base_url = provider.resolved_base_url();
-        let api_key = provider
-            .api_key_from_env()
-            .or_else(crate::credentials::load_api_key)
-            .context("no API key: run `sakana login` or set SAKANA_API_KEY")?;
+        let api_key = resolve_key(provider).ok_or_else(|| {
+            let hint = match (provider.sakana_console_url(), provider.api_key_env_name()) {
+                (Some(_), Some(env)) => format!("run `sakana login` or set {env}"),
+                (Some(_), None) => "run `sakana login`".to_owned(),
+                (None, Some(env)) => format!(
+                    "set {env} or store `provider/{}` in credentials.json",
+                    provider.id
+                ),
+                (None, None) => format!("store `provider/{}` in credentials.json", provider.id),
+            };
+            anyhow::anyhow!("no API key for provider `{}`: {hint}", provider.id)
+        })?;
+        let mut client =
+            Self::new_http(base_url, api_key, wire_model).with_provider_id(&provider.id);
+        if let Some(web_search) = provider.web_search {
+            client = client.with_web_search(web_search);
+        }
+        Ok(client)
+    }
+
+    /// Build from env: `SAKANA_MODEL` (supporting `<provider>/<model>` or bare
+    /// model id), that provider's endpoint & API key, and
+    /// `SAKANA_REASONING_EFFORT`. Falls back to the key saved by `sakana login`
+    /// for the default provider.
+    pub fn from_env() -> Result<Self, anyhow::Error> {
         let model = std::env::var("SAKANA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
         let effort = std::env::var("SAKANA_REASONING_EFFORT").unwrap_or_default();
-        Ok(Self::new_http(base_url, api_key, model).with_reasoning_effort(&effort))
+        Ok(Self::for_model(&model)?.with_reasoning_effort(&effort))
     }
 
     pub fn with_retry_schedule(self, retry_schedule: StdSchedule) -> Self {
@@ -389,7 +468,65 @@ mod tests {
     fn the_model_forwards_through_the_retry_wrapper() {
         let client = LlmClient::new_http("http://x", "k", "fugu")
             .with_retry()
-            .with_model("fugu-max");
+            .with_model("fugu-max")
+            .with_provider_id("sakana");
         assert_eq!(client.model_id(), Some("fugu-max"));
+        assert_eq!(client.provider_id(), Some("sakana"));
+        assert_eq!(
+            client.catalog_model_id().as_deref(),
+            Some("sakana/fugu-max")
+        );
+    }
+
+    #[test]
+    fn for_model_routes_to_owning_provider_and_strips_prefix_on_wire() {
+        let providers: Vec<crate::providers::Provider> =
+            serde_json::from_value(serde_json::json!([
+                {
+                    "id": "sakana",
+                    "base_url": "https://api.sakana.ai/v1",
+                    "reasoning_efforts": ["high", "xhigh"]
+                },
+                {
+                    "id": "minimax-cn",
+                    "base_url": "https://api.minimaxi.com/v1",
+                    "reasoning_efforts": [],
+                    "env_keys": {"api_key": "MINIMAX_API_KEY"},
+                    "web_search": false
+                }
+            ]))
+            .unwrap();
+
+        let client = LlmClient::for_model_in(&providers, "minimax-cn/MiniMax-M4", |p| {
+            (p.id == "minimax-cn").then(|| "mm-key".to_owned())
+        })
+        .expect("minimax client");
+        assert_eq!(client.model_id(), Some("MiniMax-M4"));
+        assert_eq!(client.provider_id(), Some("minimax-cn"));
+        assert_eq!(
+            client.catalog_model_id().as_deref(),
+            Some("minimax-cn/MiniMax-M4")
+        );
+        assert_eq!(client.web_search(), Some(false));
+
+        let bare = LlmClient::for_model_in(&providers, "fugu-max", |p| {
+            (p.id == "sakana").then(|| "sk-key".to_owned())
+        })
+        .expect("bare defaults to sakana");
+        assert_eq!(bare.model_id(), Some("fugu-max"));
+        assert_eq!(bare.provider_id(), Some("sakana"));
+        assert_eq!(bare.web_search(), Some(true));
+
+        let unknown = LlmClient::for_model_in(&providers, "nope/model", |_| Some("k".to_owned()))
+            .unwrap_err();
+        assert!(format!("{unknown:#}").contains("unknown provider"));
+
+        let missing_key =
+            LlmClient::for_model_in(&providers, "minimax-cn/MiniMax-M4", |_| None).unwrap_err();
+        let msg = format!("{missing_key:#}");
+        assert!(
+            msg.contains("minimax-cn") && msg.contains("MINIMAX_API_KEY"),
+            "{msg}"
+        );
     }
 }
