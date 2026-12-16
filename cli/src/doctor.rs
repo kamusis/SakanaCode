@@ -4,10 +4,18 @@
 use std::path::Path;
 
 use anyhow::Result;
-use sakanacode_core::providers;
+use sakanacode_core::providers::{self, ApiKeySource};
 
 use crate::cli::PermissionMode;
 use crate::spawn::{self, ClientSettings};
+
+fn key_source_label(source: ApiKeySource) -> &'static str {
+    match source {
+        ApiKeySource::Env => "found (env)",
+        ApiKeySource::Vault => "found (vault)",
+        ApiKeySource::Login => "found (login)",
+    }
+}
 
 /// Report the EFFECTIVE configuration (after env resolution and the
 /// permission flags) and whether a usable API key exists. Prints to stdout and
@@ -20,40 +28,64 @@ pub async fn run(
     client: &ClientSettings,
     engine: Option<&str>,
 ) -> Result<()> {
-    let base = providers::active().resolved_base_url();
     let ClientSettings {
         model,
         effort,
         web_search,
         ..
     } = client;
-
-    // Mirror `Client::from_env`'s key resolution: SAKANA_API_KEY first, then the
-    // key stored by `login`.
-    let has_env_key = providers::active().api_key_from_env().is_some();
-    let has_key = has_env_key || sakanacode_core::credentials::load_api_key().is_some();
+    let resolved = providers::resolve_model(model);
+    let provider = resolved.map(|(p, _)| p);
+    let base = provider
+        .map(providers::Provider::resolved_base_url)
+        .unwrap_or_else(|| "<unknown provider>".to_owned());
+    let key_source = provider.and_then(|p| p.resolve_api_key_with_source().map(|(_, s)| s));
+    let effective_web_search = *web_search && provider.and_then(|p| p.web_search).unwrap_or(true);
     let in_git = cwd.ancestors().any(|p| p.join(".git").exists());
 
     println!("sakana doctor");
     println!("  version    {}", crate::update::VERSION);
     println!("  install    {}", crate::update::describe());
     println!("  cwd        {}", cwd.display());
+    println!(
+        "  provider   {}",
+        provider.map_or("UNKNOWN", |p| p.id.as_str())
+    );
     println!("  base url   {base}");
     println!("  model      {model}");
     println!("  effort     {}", effort.as_deref().unwrap_or("none"));
-    println!("  web search {}", if *web_search { "on" } else { "off" });
     println!(
-        "  api key    {}",
-        if has_key {
-            if has_env_key {
-                "found (env)"
-            } else {
-                "found (login)"
-            }
-        } else {
-            "MISSING — run `sakana login`"
-        }
+        "  web search {}",
+        if effective_web_search { "on" } else { "off" }
     );
+    let key_status = match (provider, key_source) {
+        (Some(_), Some(source)) => key_source_label(source).to_owned(),
+        (Some(p), None) => match (p.sakana_console_url(), p.api_key_env_name()) {
+            (Some(_), _) => "MISSING — run `sakana login`".to_owned(),
+            (None, Some(env)) => format!(
+                "MISSING — set {env} or store `provider/{}` in credentials.json",
+                p.id
+            ),
+            (None, None) => format!("MISSING — store `provider/{}` in credentials.json", p.id),
+        },
+        (None, _) => {
+            let configured: Vec<&str> = providers::all().iter().map(|p| p.id.as_str()).collect();
+            format!("UNKNOWN PROVIDER (configured: {})", configured.join(", "))
+        }
+    };
+    println!("  api key    {key_status}");
+    if providers::all().len() > 1 {
+        let summary: Vec<String> = providers::all()
+            .iter()
+            .map(|p| match p.resolve_api_key_with_source() {
+                Some((_, ApiKeySource::Env)) => format!("{} (env)", p.id),
+                Some((_, ApiKeySource::Vault)) => format!("{} (vault)", p.id),
+                Some((_, ApiKeySource::Login)) => format!("{} (login)", p.id),
+                None => format!("{} (no key)", p.id),
+            })
+            .collect();
+        println!("  providers  {}", summary.join(", "));
+    }
     // The same resolution a run performs, so doctor gates on it too.
     let engine_check = spawn::resolve_engine(engine, cwd);
     match &engine_check {
@@ -99,6 +131,13 @@ pub async fn run(
         None => println!("  log        none — no home folder"),
     }
 
-    anyhow::ensure!(has_key, "no API key configured (run `sakana login`)");
+    let Some(provider) = provider else {
+        anyhow::bail!("unknown provider in model `{model}`");
+    };
+    anyhow::ensure!(
+        key_source.is_some(),
+        "no API key configured for provider `{}`",
+        provider.id
+    );
     engine_check.map(drop)
 }

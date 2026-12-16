@@ -156,7 +156,10 @@ async fn run_inner(
         eprintln!("--------");
         eprintln!("workdir: {}", cwd.display());
         eprintln!("model: {model}");
-        eprintln!("base url: {}", providers::active().resolved_base_url());
+        let base_url = providers::resolve_model(&model)
+            .map(|(provider, _)| provider.resolved_base_url())
+            .unwrap_or_else(|| providers::active().resolved_base_url());
+        eprintln!("base url: {base_url}");
         eprintln!("engine: {engine_label}");
         eprintln!("sandbox: {}", mode_word(mode));
         let network = spawn::network_allowed(mode, allow_network);

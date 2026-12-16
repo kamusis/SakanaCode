@@ -3,7 +3,7 @@
 //! type owns the steps, the selections, and the list rows.
 
 use ratatui::text::{Line, Span};
-use sakanacode_core::model_catalog;
+use sakanacode_core::{model_catalog, providers};
 
 use super::super::ui;
 
@@ -52,7 +52,7 @@ fn listed_models(
 ) -> Vec<String> {
     let (mut models, rest): (Vec<String>, Vec<String>) = known
         .iter()
-        .filter(|m| preferred(m) || representative(m) || *m == current)
+        .filter(|m| preferred(m) || representative(m) || providers::same_model_spec(m, current))
         .cloned()
         .partition(|m| preferred(m));
     models.extend(rest);
@@ -94,17 +94,25 @@ impl ModelPicker {
                 }
             }
             _ => {
-                let mut models: Vec<String> =
-                    FALLBACK_MODELS.iter().map(|m| (*m).to_string()).collect();
-                if !models.iter().any(|m| m == current_model) {
-                    models.insert(0, current_model.to_string());
+                let mut models: Vec<String> = FALLBACK_MODELS
+                    .iter()
+                    .map(|m| providers::canonicalize_model_id(m))
+                    .collect();
+                if !models
+                    .iter()
+                    .any(|m| providers::same_model_spec(m, current_model))
+                {
+                    models.insert(0, providers::canonicalize_model_id(current_model));
                 }
                 models
             }
         };
-        let model_idx = models.iter().position(|m| m == current_model).unwrap_or(0);
+        let model_idx = models
+            .iter()
+            .position(|m| providers::same_model_spec(m, current_model))
+            .unwrap_or(0);
 
-        let efforts = effort_rows(current_model);
+        let efforts = effort_rows(&models[model_idx]);
         let effort_idx = efforts
             .iter()
             .position(|e| e.as_deref() == current_effort)
@@ -237,21 +245,23 @@ mod tests {
 
     #[test]
     fn preselects_the_live_model_and_effort() {
+        let canon = providers::canonicalize_model_id;
         let offered = model_catalog::reasoning_efforts("fugu-ultra");
         let last = offered.last().unwrap();
         let mut picker = ModelPicker::new("fugu-ultra", Some(last), None);
         assert!(picker.advance().is_none(), "first Enter steps to effort");
         let (model, effort) = picker.advance().expect("second Enter finishes");
-        assert_eq!(model, "fugu-ultra");
+        assert_eq!(model, canon("fugu-ultra"));
         assert_eq!(effort.as_ref(), Some(last));
     }
 
     #[test]
     fn unknown_live_model_is_added_and_selected() {
+        let canon = providers::canonicalize_model_id;
         let mut picker = ModelPicker::new("fugu-pro", None, None);
         picker.advance();
         let (model, effort) = picker.advance().unwrap();
-        assert_eq!(model, "fugu-pro", "the live model leads the list");
+        assert_eq!(model, canon("fugu-pro"), "the live model leads the list");
         let offered = model_catalog::reasoning_efforts("fugu-pro");
         assert_eq!(effort.as_ref(), offered.first(), "first effort preselected");
     }
@@ -260,10 +270,16 @@ mod tests {
     #[test]
     fn discovered_models_replace_the_fallback() {
         // Ids no model list has, so the machine's cached metadata can't hide them.
-        let discovered = vec!["test-model-a".to_string(), "test-model-b".to_string()];
-        let picker = ModelPicker::new("test-model-b", None, Some(&discovered));
+        let discovered = vec![
+            "sakana/test-model-a".to_string(),
+            "minimax-cn/MiniMax-M4".to_string(),
+        ];
+        let picker = ModelPicker::new("minimax-cn/MiniMax-M4", None, Some(&discovered));
         let rows = flat(&picker.rows());
-        assert!(rows.iter().any(|r| r.contains("test-model-a")));
+        assert!(rows.iter().any(|r| r.contains("sakana/test-model-a")));
+        assert!(rows
+            .iter()
+            .any(|r| r.contains(ui::MARKER) && r.contains("minimax-cn/MiniMax-M4")));
         assert!(!rows.iter().any(|r| r.contains("fugu-ultra")));
 
         let picker = ModelPicker::new("fugu", None, Some(&[]));
@@ -275,7 +291,10 @@ mod tests {
     /// listed one.
     #[test]
     fn a_model_the_discovered_list_lacks_is_not_offered() {
-        let discovered = vec!["test-model-a".to_string(), "test-model-b".to_string()];
+        let discovered = vec![
+            "sakana/test-model-a".to_string(),
+            "sakana/test-model-b".to_string(),
+        ];
         let mut picker = ModelPicker::new("retired", None, Some(&discovered));
         assert!(!flat(&picker.rows()).iter().any(|r| r.contains("retired")));
         picker.advance();
@@ -298,9 +317,13 @@ mod tests {
     /// `/effort` skips the model list: the first Enter already finishes.
     #[test]
     fn for_effort_opens_on_the_live_models_efforts() {
+        let canon = providers::canonicalize_model_id;
         let offered = model_catalog::reasoning_efforts("fugu");
         let mut picker = ModelPicker::for_effort("fugu", offered.last().map(String::as_str));
-        assert_eq!(picker.title(), "Reasoning effort for fugu");
+        assert_eq!(
+            picker.title(),
+            format!("Reasoning effort for {}", canon("fugu"))
+        );
         assert_eq!(
             picker.selected(),
             offered.len() - 1,
@@ -310,36 +333,41 @@ mod tests {
         picker.move_sel(1);
         assert_eq!(
             picker.advance(),
-            Some(("fugu".to_string(), offered.first().cloned()))
+            Some((canon("fugu"), offered.first().cloned()))
         );
     }
 
     #[test]
     fn selection_moves_and_wraps_per_step() {
+        let canon = providers::canonicalize_model_id;
         let mut picker = ModelPicker::new("fugu", None, None);
-        // Model list: fugu, fugu-ultra. Up from the top wraps to the bottom.
+        // Model list: sakana/fugu, sakana/fugu-ultra. Up from the top wraps to the bottom.
         picker.move_sel(-1);
         picker.advance();
         // Effort list: only the model's efforts; Down selects the second.
         picker.move_sel(1);
         let (model, effort) = picker.advance().unwrap();
-        assert_eq!(model, "fugu-ultra");
+        assert_eq!(model, canon("fugu-ultra"));
         let offered = model_catalog::reasoning_efforts("fugu-ultra");
         assert_eq!(effort.as_ref(), offered.get(1));
     }
 
     #[test]
     fn render_shows_the_step_and_marks_the_selection() {
+        let canon = providers::canonicalize_model_id;
         let mut picker = ModelPicker::new("fugu", None, None);
         let rows = flat(&picker.rows());
         assert_eq!(picker.title(), "Model");
         assert!(rows
             .iter()
-            .any(|r| r.contains(ui::MARKER) && r.contains("fugu")));
+            .any(|r| r.contains(ui::MARKER) && r.contains(&canon("fugu"))));
 
         picker.advance();
         let rows = flat(&picker.rows());
-        assert_eq!(picker.title(), "Reasoning effort for fugu");
+        assert_eq!(
+            picker.title(),
+            format!("Reasoning effort for {}", canon("fugu"))
+        );
         assert_eq!(picker.enter_verb(), "apply");
         let offered = model_catalog::reasoning_efforts("fugu");
         assert!(rows

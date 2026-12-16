@@ -1205,28 +1205,30 @@ mod tests {
         app.on_term_event(k(KeyCode::Down));
         app.on_term_event(k(KeyCode::Enter));
 
+        let canon = sakanacode_core::providers::canonicalize_model_id;
         assert!(app.modal.is_none(), "picker closed on apply");
-        assert_eq!(app.model, "fugu-ultra");
+        assert_eq!(app.model, canon("fugu-ultra"));
         let offered = sakanacode_core::model_catalog::reasoning_efforts("fugu-ultra");
         let second = offered[1].as_str();
         assert_eq!(app.effort.as_deref(), Some(second));
         // The respawn builds its client from these.
         let settings = app.client_settings();
-        assert_eq!(settings.model, "fugu-ultra");
+        assert_eq!(settings.model, canon("fugu-ultra"));
         assert_eq!(settings.effort.as_deref(), Some(second));
         assert_eq!(
             app.take_request(),
             Some(Request::Restart),
             "a pick requests a respawn"
         );
+        let expected_note = format!("Model → {}", canon("fugu-ultra"));
         assert!(app
             .transcript
             .blocks()
             .iter()
-            .any(|b| matches!(b, Block::Raw(t) if t.contains("Model → fugu-ultra"))));
+            .any(|b| matches!(b, Block::Raw(t) if t.contains(&expected_note))));
         // The pick was persisted as the default for future runs.
         let saved = crate::prefs::load();
-        assert_eq!(saved.model.as_deref(), Some("fugu-ultra"));
+        assert_eq!(saved.model.as_deref(), Some(canon("fugu-ultra").as_str()));
         assert_eq!(saved.reasoning_effort.as_deref(), Some(second));
         let _ = std::fs::remove_dir_all(home);
     }
@@ -1352,8 +1354,9 @@ mod tests {
         let _env = env_guard();
         let home = tempfile::tempdir().unwrap();
         std::env::set_var("SAKANA_HOME", home.path());
+        let canon = sakanacode_core::providers::canonicalize_model_id;
         let mut app = mk();
-        let model = app.model.clone();
+        let model = canon(&app.model);
         app.composer.set("/effort".to_string());
         app.submit();
         let rows = app.modal.as_ref().expect("picker opened").lines(60, 20);
@@ -1417,6 +1420,30 @@ mod tests {
         assert_eq!(app.effort.as_deref(), Some(last));
         assert_eq!(app.take_request(), None);
         assert!(last_note(&app).contains("doesn't take reasoning effort default"));
+    }
+
+    #[tokio::test]
+    async fn slash_model_direct_validates_provider_and_switches_when_authenticated() {
+        let _env = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("SAKANA_HOME", home.path());
+        let mut app = mk();
+        let last_note = |app: &App| match app.transcript.blocks().last() {
+            Some(Block::Raw(text)) => text.clone(),
+            _ => String::new(),
+        };
+
+        // Unknown provider is rejected without respawning.
+        app.run_slash("model", "unknown-provider/foo");
+        assert_eq!(app.take_request(), None);
+        assert!(last_note(&app).contains("Invalid model"));
+
+        // Model with no efforts reports a clean message on `/effort <level>`.
+        app.model = "unknown-provider/foo".to_string();
+        app.run_slash("effort", "high");
+        assert_eq!(app.take_request(), None);
+        assert!(last_note(&app).contains("doesn't take a reasoning effort"));
+        assert!(!last_note(&app).contains("try "));
     }
 
     // ── /resume ──────────────────────────────────────────────────────────

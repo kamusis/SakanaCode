@@ -11,7 +11,7 @@ use anyhow::Result;
 use crossterm::event::Event as CtEvent;
 use jiff::tz::TimeZone;
 use sakanacode_core::client::LlmClient;
-use sakanacode_core::providers::Quota;
+use sakanacode_core::providers::{self, Quota};
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
@@ -247,7 +247,8 @@ impl Runtime {
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
-                    self.quota_rx = Some(super::spawn_quota_query());
+                    let model = self.app.client_settings().model;
+                    self.quota_rx = Some(super::spawn_quota_query(&model));
                 }
             }
         }
@@ -279,6 +280,7 @@ impl Runtime {
         match self.client() {
             Ok(client) => {
                 self.respawn_with(client).await;
+                self.models_rx = Some(super::spawn_model_discovery());
                 self.app.note(format!(
                     "· Signed in — key saved to {}; the session reconnected",
                     signed_in.store
@@ -563,7 +565,18 @@ pub(super) async fn run(
 ) -> Result<()> {
     // First, so the least type-ahead is lost to the terminal query.
     theme::init();
-    let ready_client = super::client(&settings).ok();
+    let ready_client = match super::client(&settings) {
+        Ok(client) => Some(client),
+        Err(err) => {
+            let can_onboard = providers::resolve_model(&settings.model)
+                .is_some_and(|(p, _)| p.id == providers::active().id);
+            if can_onboard {
+                None
+            } else {
+                return Err(err);
+            }
+        }
+    };
     // Before raw mode, like onboarding: a broken engine is an error in the
     // user's shell, and the wasm compile cost is paid here rather than
     // behind a repainting tail.

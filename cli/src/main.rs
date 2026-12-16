@@ -89,7 +89,7 @@ async fn run(args: Cli) -> Result<()> {
             std::env::var("SAKANA_REASONING_EFFORT").ok(),
             saved.reasoning_effort.filter(|e| !e.trim().is_empty()),
         ],
-        &model_catalog::model_ids(),
+        &model_catalog::canonical_model_ids(),
     );
     let client = spawn::ClientSettings {
         model,
@@ -320,28 +320,40 @@ fn logout() -> Result<()> {
 
 /// The model for a run that neither the flag nor the environment names: the
 /// saved `/model` pick, else the built-in default, each only while `listed`
-/// offers it or is empty; else that list's first entry.
+/// offers it (matching bare or canonical `provider/model`) or is empty; else
+/// that list's first entry.
 pub(crate) fn unnamed_model(saved: Option<&str>, listed: &[String]) -> String {
-    let offered = |m: &&str| listed.is_empty() || listed.iter().any(|l| l == m);
-    let model = [saved, Some(DEFAULT_MODEL)]
-        .into_iter()
-        .flatten()
-        .find(offered);
-    // An empty list offers the default, so `listed` has a first entry here.
-    model.unwrap_or_else(|| &listed[0]).to_string()
+    if listed.is_empty() {
+        return saved
+            .map(providers::canonicalize_model_id)
+            .unwrap_or_else(|| providers::canonicalize_model_id(DEFAULT_MODEL));
+    }
+    for candidate in [saved, Some(DEFAULT_MODEL)].into_iter().flatten() {
+        if let Some(matched) = listed
+            .iter()
+            .find(|l| *l == candidate || providers::same_model_spec(l, candidate))
+        {
+            return matched.clone();
+        }
+    }
+    listed[0].clone()
 }
 
 /// The model, its reasoning effort, and whether the flag or the environment
 /// named the model. Each comes from the first of the flag, the environment
-/// and the saved `/model` pick to name one. No model falls back to
-/// [`unnamed_model`] over `listed`, the cached model list; no effort to the
-/// model's first offered level.
+/// and the saved `/model` pick to name one. Bare model ids are normalized to
+/// canonical `provider/model` (defaulting to the active provider). No model
+/// falls back to [`unnamed_model`] over `listed`, the cached model list; no
+/// effort to the model's first offered level.
 fn resolve_model(
     model: [Option<String>; 3],
     effort: [Option<String>; 3],
     listed: &[String],
 ) -> (String, Option<String>, bool) {
-    let [flag, env, saved] = model.map(|m| m.filter(|m| !m.trim().is_empty()));
+    let [flag, env, saved] = model.map(|m| {
+        m.filter(|m| !m.trim().is_empty())
+            .map(|m| providers::canonicalize_model_id(&m))
+    });
     let named = flag.or(env);
     let model_named = named.is_some();
     // The cached list can be older than the saved pick, so it never drops one.
@@ -373,50 +385,66 @@ mod tests {
         Some(s.to_string())
     }
 
-    /// Flag, then environment, then the saved pick; blanks are skipped.
+    /// Flag, then environment, then the saved pick; blanks are skipped, and
+    /// bare names canonicalize to the default provider.
     #[test]
     fn the_model_comes_from_the_first_source_that_names_one() {
+        let canon = sakanacode_core::providers::canonicalize_model_id;
         let model = |sources| resolve_model(sources, [None, None, None], &[]).0;
-        assert_eq!(model([some("flag"), some("env"), some("saved")]), "flag");
-        assert_eq!(model([None, some("env"), some("saved")]), "env");
-        assert_eq!(model([some(""), some("  "), some("saved")]), "saved");
-        assert_eq!(model([None, None, None]), DEFAULT_MODEL);
+        assert_eq!(
+            model([some("flag"), some("env"), some("saved")]),
+            canon("flag")
+        );
+        assert_eq!(model([None, some("env"), some("saved")]), canon("env"));
+        assert_eq!(model([some(""), some("  "), some("saved")]), canon("saved"));
+        assert_eq!(model([None, None, None]), canon(DEFAULT_MODEL));
+        // Explicit provider/model stays untouched.
+        assert_eq!(
+            model([some("minimax-cn/MiniMax-M4"), None, None]),
+            "minimax-cn/MiniMax-M4"
+        );
     }
 
     #[test]
     fn no_named_model_takes_the_default_the_list_offers_else_its_first() {
+        let canon = sakanacode_core::providers::canonicalize_model_id;
+        let default = canon(DEFAULT_MODEL);
         let model = |named, listed: [&str; 2]| {
             let listed = listed.map(String::from);
             resolve_model([named, None, None], [None, None, None], &listed).0
         };
-        assert_eq!(model(None, ["first", DEFAULT_MODEL]), DEFAULT_MODEL);
+        assert_eq!(model(None, ["first", &default]), default);
         assert_eq!(model(None, ["first", "second"]), "first");
         // The list never overrides a named model.
-        assert_eq!(model(some("flag"), ["first", "second"]), "flag");
+        assert_eq!(model(some("flag"), ["first", "second"]), canon("flag"));
     }
 
     #[test]
     fn a_cached_list_never_drops_a_saved_model() {
+        let canon = sakanacode_core::providers::canonicalize_model_id;
         let listed = ["first".to_string()];
         let model = |sources| resolve_model(sources, [None, None, None], &listed).0;
-        assert_eq!(model([None, None, some("saved")]), "saved");
-        assert_eq!(model([None, some("env"), some("saved")]), "env");
+        assert_eq!(model([None, None, some("saved")]), canon("saved"));
+        assert_eq!(model([None, some("env"), some("saved")]), canon("env"));
     }
 
     #[test]
     fn an_unnamed_model_is_one_the_list_offers() {
+        let canon = sakanacode_core::providers::canonicalize_model_id;
+        let default = canon(DEFAULT_MODEL);
         let model = |saved, listed: &[&str]| {
             let listed = listed.iter().map(|m| m.to_string()).collect::<Vec<_>>();
             unnamed_model(saved, &listed)
         };
-        assert_eq!(model(Some("saved"), &[]), "saved");
+        assert_eq!(model(Some("saved"), &[]), canon("saved"));
         assert_eq!(model(Some("saved"), &["first", "saved"]), "saved");
-        assert_eq!(model(Some("saved"), &["first", "second"]), "first");
         assert_eq!(
-            model(Some("saved"), &["first", DEFAULT_MODEL]),
-            DEFAULT_MODEL
+            model(Some("fugu-max"), &["minimax-cn/MiniMax-M4", &default]),
+            default
         );
-        assert_eq!(model(None, &[]), DEFAULT_MODEL);
+        assert_eq!(model(Some("saved"), &["first", "second"]), "first");
+        assert_eq!(model(Some("saved"), &["first", &default]), default);
+        assert_eq!(model(None, &[]), default);
     }
 
     #[test]

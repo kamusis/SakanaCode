@@ -40,10 +40,11 @@ pub struct ClientSettings {
 
 impl ClientSettings {
     pub fn client(&self) -> Result<LlmClient> {
-        Ok(LlmClient::from_env()?
-            .with_model(&self.model)
+        let client = LlmClient::for_model(&self.model)?;
+        let web_search = self.web_search && client.web_search().unwrap_or(true);
+        Ok(client
             .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
-            .with_web_search(self.web_search))
+            .with_web_search(web_search))
     }
 }
 

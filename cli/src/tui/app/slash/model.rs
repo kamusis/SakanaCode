@@ -1,22 +1,60 @@
 //! `/model` and `/effort` — pick the session's model and reasoning effort.
 
-use sakanacode_core::model_catalog;
+use sakanacode_core::{model_catalog, providers};
 
 use super::super::modal::{Modal, Panel};
 use super::super::picker::{self, ModelPicker};
 use super::super::Request;
 use super::{App, Block};
 
-/// Open the two-step picker (model, then effort).
+/// Bare `/model` opens the two-step picker (model, then effort).
+/// `/model <spec>` switches directly (accepting `<provider>/<model>` or bare `<model>`).
 ///
 /// Needs an idle session: applying a pick respawns it (the client binds at
 /// spawn, like the policy), which would kill the running turn.
-pub(super) fn run(app: &mut App, _args: &str) {
-    app.modal = Some(Modal::new(Panel::Model(ModelPicker::new(
-        &app.model,
-        app.effort.as_deref(),
-        app.known_models.as_deref(),
-    ))));
+pub(super) fn run(app: &mut App, args: &str) {
+    let spec = args.trim();
+    if spec.is_empty() {
+        app.modal = Some(Modal::new(Panel::Model(ModelPicker::new(
+            &app.model,
+            app.effort.as_deref(),
+            app.known_models.as_deref(),
+        ))));
+        return;
+    }
+
+    let canonical = providers::canonicalize_model_id(spec);
+    let Some((provider, _)) = providers::resolve_model(&canonical) else {
+        let configured: Vec<&str> = providers::all().iter().map(|p| p.id.as_str()).collect();
+        app.note(format!(
+            "· Invalid model `{spec}` — configured providers: {}",
+            configured.join(", ")
+        ));
+        return;
+    };
+    if provider.resolve_api_key().is_none() {
+        app.note(format!(
+            "· No API key configured for provider `{}`",
+            provider.id
+        ));
+        return;
+    }
+
+    let offered = model_catalog::reasoning_efforts(&canonical);
+    let effort = app
+        .effort
+        .clone()
+        .filter(|e| offered.contains(e))
+        .or_else(|| offered.first().cloned());
+    if canonical == app.model && effort == app.effort {
+        app.note(format!(
+            "· Already using {} · effort {}",
+            app.model,
+            picker::effort_label(app.effort.as_deref()),
+        ));
+        return;
+    }
+    app.apply_model_pick(canonical, effort);
 }
 
 /// `/effort`: bare opens the picker on the effort step for the live model;
@@ -31,6 +69,10 @@ pub(super) fn effort(app: &mut App, args: &str) {
     }
     let level = args.to_ascii_lowercase();
     let offered = model_catalog::reasoning_efforts(&app.model);
+    if offered.is_empty() {
+        app.note(format!("· {} doesn't take a reasoning effort", app.model));
+        return;
+    }
     if !offered.contains(&level) {
         app.note(format!(
             "· {} doesn't take reasoning effort {level} — try {}",

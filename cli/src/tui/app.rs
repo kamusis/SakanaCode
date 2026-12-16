@@ -254,7 +254,10 @@ impl App {
         }
         if !self.model_named {
             self.model_due = Some(crate::unnamed_model(saved, &models));
-        } else if !models.contains(&self.model) {
+        } else if !models
+            .iter()
+            .any(|m| providers::same_model_spec(m, &self.model))
+        {
             self.note(format!(
                 "· {} is no longer available — run /model to pick another",
                 self.model
@@ -269,10 +272,18 @@ impl App {
         if self.is_busy() {
             return;
         }
-        let Some(model) = self.model_due.take().filter(|m| *m != self.model) else {
+        let Some(model) = self
+            .model_due
+            .take()
+            .filter(|m| !providers::same_model_spec(m, &self.model))
+        else {
             return;
         };
-        let listed = |known: &Vec<String>| known.contains(&self.model);
+        let listed = |known: &Vec<String>| {
+            known
+                .iter()
+                .any(|m| providers::same_model_spec(m, &self.model))
+        };
         if !self.known_models.as_ref().is_some_and(listed) {
             self.note(format!("· {} is no longer available", self.model));
         }
