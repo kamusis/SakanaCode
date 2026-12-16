@@ -5,7 +5,7 @@
 //! common metadata defaults, per-invocation limits, manifest source resolution,
 //! and Wasmtime engine/deadline setup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -330,23 +330,69 @@ pub struct WasiResources {
     http_hooks: NativeCertHooks,
 }
 
-/// One host directory mounted into a module's sandbox, at its host path.
+/// One host directory mounted into a module's sandbox.
+///
+/// Normally a directory is mounted at its own host path (`guest_path: None`).
+/// When `guest_path` is `Some`, the resolved host directory `path` is mounted
+/// inside the sandbox at `guest_path` instead, allowing symlinked skill
+/// directories to remain reachable at their lexical paths under WASI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preopen {
     pub path: PathBuf,
+    pub guest_path: Option<PathBuf>,
     /// Whether the module may create, modify, rename and delete under it.
     /// Read access is always granted.
     pub writable: bool,
+}
+
+impl Preopen {
+    pub fn new(path: PathBuf, writable: bool) -> Self {
+        Self {
+            path,
+            guest_path: None,
+            writable,
+        }
+    }
+
+    pub fn read_only_alias(host_path: PathBuf, guest_path: PathBuf) -> Self {
+        Self {
+            path: host_path,
+            guest_path: Some(guest_path),
+            writable: false,
+        }
+    }
+}
+
+fn preopen_dir(builder: &mut WasiCtxBuilder, host_dir: &Path, guest_dir: &Path, writable: bool) {
+    let (dir_perms, file_perms) = if writable {
+        (DirPerms::all(), FilePerms::all())
+    } else {
+        (DirPerms::READ, FilePerms::READ)
+    };
+    let guest = guest_dir.to_string_lossy();
+
+    // if windows, preopen `/`-separated path as well for supporting WASM modules
+    // that opens files with `/`-separated file paths.
+    let aliases = cfg!(windows)
+        .then(|| guest.replace('\\', "/"))
+        .map(|path| path.trim_end_matches('/').to_owned())
+        .filter(|path| !path.is_empty() && *path != guest);
+
+    for guest in std::iter::once(guest.as_ref()).chain(aliases.as_deref()) {
+        if let Err(error) = builder.preopened_dir(host_dir, guest, dir_perms, file_perms) {
+            log::warn!(
+                "module preopen {} -> {guest} failed: {error}",
+                host_dir.display()
+            );
+        }
+    }
 }
 
 impl WasiResources {
     pub fn with_preopen_roots(links: &WasmLinkConfig, preopen_roots: &[PathBuf]) -> Self {
         let preopens = preopen_roots
             .iter()
-            .map(|path| Preopen {
-                path: path.clone(),
-                writable: false,
-            })
+            .map(|path| Preopen::new(path.clone(), false))
             .collect::<Vec<_>>();
         Self::with_preopens(links, &preopens)
     }
@@ -367,28 +413,29 @@ impl WasiResources {
                 .allow_udp(true);
         }
         if links.wasi {
-            let roots: Vec<PathBuf> = preopens.iter().map(|p| p.path.clone()).collect();
-            for dir in mountable(&roots) {
-                let writable = preopens.iter().any(|p| p.path == dir && p.writable);
-                let (dir_perms, file_perms) = if writable {
-                    (DirPerms::all(), FilePerms::all())
-                } else {
-                    (DirPerms::READ, FilePerms::READ)
-                };
-                let guest = dir.to_string_lossy();
-
-                // if windows, preopen `/`-separated path as well for supporting WASM modules
-                // that opens files with `/`-separated file paths.
-                let aliases = cfg!(windows)
-                    .then(|| guest.replace('\\', "/"))
-                    .map(|path| path.trim_end_matches('/').to_owned())
-                    .filter(|path| !path.is_empty() && *path != guest);
-
-                for guest in std::iter::once(guest.as_ref()).chain(aliases.as_deref()) {
-                    if let Err(error) = builder.preopened_dir(dir, guest, dir_perms, file_perms) {
-                        log::warn!("module preopen {} failed: {error}", dir.display());
-                    }
+            let mut mounted_guests = BTreeSet::new();
+            let direct_roots: Vec<PathBuf> = preopens
+                .iter()
+                .filter(|p| p.guest_path.is_none())
+                .map(|p| p.path.clone())
+                .collect();
+            for dir in mountable(&direct_roots) {
+                if !mounted_guests.insert(dir.to_path_buf()) {
+                    continue;
                 }
+                let writable = preopens
+                    .iter()
+                    .any(|p| p.guest_path.is_none() && p.path == dir && p.writable);
+                preopen_dir(&mut builder, dir, dir, writable);
+            }
+            for preopen in preopens {
+                let Some(guest_dir) = &preopen.guest_path else {
+                    continue;
+                };
+                if !preopen.path.is_dir() || !mounted_guests.insert(guest_dir.clone()) {
+                    continue;
+                }
+                preopen_dir(&mut builder, &preopen.path, guest_dir, preopen.writable);
             }
         }
         Self {

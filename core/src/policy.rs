@@ -544,6 +544,27 @@ fn within_secret_subpath(path: &Path, home: &Path) -> bool {
     within_protected_subpath(&path, &secrets) || within_protected_entry(&path, &secrets)
 }
 
+/// Whether `path` falls under or encloses any credential path in `home`
+/// (including `.ssh`), under any spelling of its names or at its
+/// symlink-resolved location.
+pub(crate) fn overlaps_secret_subpath(path: &Path, home: &Path) -> bool {
+    let path = path.clean();
+    let folded_path = name_folded(&path);
+    let secrets: Vec<_> = SECRET_SUBPATHS
+        .iter()
+        .chain(std::iter::once(&".ssh"))
+        .map(|sub| home.join(sub))
+        .collect();
+    if within_protected_subpath(&path, &secrets) || within_protected_entry(&path, &secrets) {
+        return true;
+    }
+    secrets.iter().any(|secret| {
+        name_folded(secret).starts_with(&folded_path)
+            || resolve_symlinks(secret)
+                .is_some_and(|resolved| name_folded(&resolved).starts_with(&folded_path))
+    })
+}
+
 /// The trap files of a root that IS a git dir itself.
 ///
 /// Frontends that widen

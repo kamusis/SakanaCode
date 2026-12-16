@@ -1066,6 +1066,53 @@ mod tests {
         assert_eq!(ext_cmds[0].module_id, "@std/skills-loader");
     }
 
+    /// Symlinked skill directories (and symlinked `skills` containers) pointing
+    /// outside the preopened roots are discovered as `/skill-id` commands.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_collects_slash_commands_from_symlinked_skills() {
+        let cwd = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+
+        let linked_skill_target = external.path().join("repo/linked-skill");
+        std::fs::create_dir_all(&linked_skill_target).unwrap();
+        std::fs::write(
+            linked_skill_target.join("SKILL.md"),
+            "---\nname: linked-skill\ndescription: A symlinked skill.\n---\nlinked body",
+        )
+        .unwrap();
+        std::fs::create_dir_all(cwd.path().join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(
+            &linked_skill_target,
+            cwd.path().join(".agents/skills/linked-skill"),
+        )
+        .unwrap();
+
+        let linked_container_target = external.path().join("shared-skills");
+        let container_skill = linked_container_target.join("from-container");
+        std::fs::create_dir_all(&container_skill).unwrap();
+        std::fs::write(
+            container_skill.join("SKILL.md"),
+            "---\nname: from-container\ndescription: Skill inside symlinked skills dir.\n---\ncontainer body",
+        )
+        .unwrap();
+        std::fs::create_dir_all(cwd.path().join(".sakana")).unwrap();
+        std::os::unix::fs::symlink(&linked_container_target, cwd.path().join(".sakana/skills"))
+            .unwrap();
+
+        let state = AgentState::new(LlmClient::new_null(), cwd.path());
+        state.initialize().await;
+
+        let names: Vec<String> = state
+            .ext_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|cmd| cmd.name.clone())
+            .collect();
+        assert_eq!(names, vec!["from-container", "linked-skill"]);
+    }
+
     #[tokio::test]
     async fn completed_subagent_releases_its_task_slot() {
         let state = AgentState::test_default(LlmClient::new_null());
